@@ -47,8 +47,32 @@ SKIP_DIRS = {
     "coverage",
 }
 STDLIB_NAMES: set[str] = set(getattr(sys, "stdlib_module_names", ())) | {"__future__"}
+NODE_STDLIB_NAMES = {
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console",
+    "constants", "crypto", "dgram", "diagnostics_channel", "dns", "domain",
+    "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+    "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline",
+    "repl", "stream", "string_decoder", "timers", "tls", "trace_events", "tty",
+    "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
+}
 OTHER_SCRIPT_EXTS = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".sh", ".bash"}
 CONFIG_EXTS = {".json", ".tsv", ".csv", ".yaml", ".yml", ".toml", ".sql"}
+
+CHECK_CALL_RE = re.compile(
+    r"""\b(?:check|note|gate|add_check|register_check|record_error)\s*\(\s*["'`]([A-Za-z0-9_\-:.]{3,64})["'`]"""
+)
+CONDITIONAL_HEADING_RE = re.compile(
+    r"(何时|不做|新增|修改|批量|独立验收|回退|打回|异常|降级|可选|豁免|分流|路由|模式|when\s+to|fallback|override|batch|optional|mode)",
+    re.I,
+)
+PARALLEL_SIBLING_RE = re.compile(
+    r"^(?:模式\s*[A-Z0-9一二三四]|方案\s*[A-Z0-9一二三四]|方式\s*[A-Z0-9一二三四]|路线\s*[A-Z0-9一二三四]|阶段\s*[A-Z0-9一二三四五六七八九十]|第\s*[0-9一二三四五六七八九十]+\s*[步阶段关层]|Step\s*\d|Phase\s*\d|Stage\s*\d|Gate\s*\d|Option\s*[A-Z0-9]|Mode\s*[A-Z0-9])",
+    re.I,
+)
+PARENT_TAXONOMY_RE = re.compile(
+    r"(?:[0-9一二三四五六七八九十]+\s*[大种个]?类|品类|分类|类型|原型|模式|方案|阶段|步骤|工作流|流程|槽位|反模式|门禁|策略|选型|场景|路线|categories|category|types|archetypes|modes|steps|phases|stages|gates|workflow|anti-patterns|patterns)",
+    re.I,
+)
 
 DOC_BRANCH_RE = re.compile(
     r"(如果|若[^干]|否则|当.{1,20}时|失败|报错|打回|回退|回滚|跳过|豁免|并行|并发|分支|分流|路由|降级|拦截|门禁|子代理|subagent|fallback|retry|reject|branch)",
@@ -184,6 +208,138 @@ def _extract_md_documented_fields(lines: list[str], rel: str) -> list[dict[str, 
     return fields
 
 
+def _excavate_markdown_structures(
+    lines: list[str], sections: list[dict[str, Any]], rel: str
+) -> dict[str, list[dict[str, Any]]]:
+    """Excavate fine-grained taxonomies, sibling step/gate groups, numbered frameworks,
+    structured tables, and conditional sections inside SKILL.md and references/*.md.
+    """
+    parallel_groups: list[dict[str, Any]] = []
+    conditional_sections: list[dict[str, Any]] = []
+
+    for idx, sec in enumerate(sections):
+        lvl = sec["level"]
+        if CONDITIONAL_HEADING_RE.search(sec["title"]):
+            conditional_sections.append({
+                "file": rel,
+                "title": sec["title"],
+                "level": lvl,
+                "span": sec["span"],
+            })
+        if lvl not in (1, 2):
+            continue
+        children: list[dict[str, Any]] = []
+        for j in range(idx + 1, len(sections)):
+            cand = sections[j]
+            if cand["start"] > sec["end"] or cand["level"] <= lvl:
+                break
+            if cand["level"] == lvl + 1:
+                children.append({"title": cand["title"], "span": cand["span"]})
+        explicit_parallel = len(children) >= 2 and sum(
+            1 for c in children if PARALLEL_SIBLING_RE.search(c["title"])
+        ) >= max(2, int(len(children) * 0.8))
+        taxonomy_parent = (
+            len(children) >= 3
+            and bool(PARENT_TAXONOMY_RE.search(sec["title"]))
+            and not bool(NON_WORKFLOW_H2_RE.match(sec["title"]))
+        )
+        if explicit_parallel or taxonomy_parent:
+            parallel_groups.append({
+                "file": rel,
+                "parent_title": sec["title"],
+                "span": sec["span"],
+                "count": len(children),
+                "items": children,
+            })
+
+    # Excavate numbered inquiry/step lists (>=3 items) and Markdown checklist/slot tables
+    numbered_lists: list[dict[str, Any]] = []
+    structured_tables: list[dict[str, Any]] = []
+    in_fence = False
+    num_item_re = re.compile(r"^(\d+)[\.\)]\s+(.+)$")
+
+    cur_list_start = 0
+    cur_list_items: list[tuple[int, str]] = []
+    cur_table_start = 0
+    cur_table_rows: list[tuple[int, list[str]]] = []
+
+    def flush_list(end_ln: int) -> None:
+        nonlocal cur_list_start, cur_list_items
+        if len(cur_list_items) >= 3:
+            numbered_lists.append({
+                "file": rel,
+                "section": _find_section_for_line(sections, cur_list_start),
+                "span": f"L{cur_list_start}-L{end_ln}",
+                "count": len(cur_list_items),
+                "items_preview": [txt[:72] for _, txt in cur_list_items[:8]],
+            })
+        cur_list_start = 0
+        cur_list_items = []
+
+    def flush_table(end_ln: int) -> None:
+        nonlocal cur_table_start, cur_table_rows
+        if len(cur_table_rows) >= 3:
+            headers = cur_table_rows[0][1]
+            # Filter out separator row |---|---|
+            data_rows = [
+                cells for _, cells in cur_table_rows[1:]
+                if not all(re.match(r"^:?-{2,}:?$", c) for c in cells if c)
+            ]
+            if len(data_rows) >= 2:
+                structured_tables.append({
+                    "file": rel,
+                    "section": _find_section_for_line(sections, cur_table_start),
+                    "span": f"L{cur_table_start}-L{end_ln}",
+                    "headers": headers[:5],
+                    "row_count": len(data_rows),
+                    "row_keys": [r[0][:48] for r in data_rows[:10] if r],
+                })
+        cur_table_start = 0
+        cur_table_rows = []
+
+    for idx, raw_line in enumerate(lines, 1):
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            flush_list(idx - 1)
+            flush_table(idx - 1)
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+
+        if stripped.startswith("|") and stripped.count("|") >= 2:
+            flush_list(idx - 1)
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if not cur_table_rows:
+                cur_table_start = idx
+            cur_table_rows.append((idx, cells))
+            continue
+        elif cur_table_rows:
+            flush_table(idx - 1)
+
+        m_num = num_item_re.match(stripped)
+        if m_num:
+            if not cur_list_items:
+                cur_list_start = idx
+            cur_list_items.append((idx, m_num.group(2).strip()))
+        elif stripped.startswith(("#", "---")):
+            flush_list(idx - 1)
+        elif not stripped:
+            continue
+        elif cur_list_items and not raw_line.startswith((" ", "\t", "-")):
+            flush_list(idx - 1)
+
+    flush_list(len(lines))
+    flush_table(len(lines))
+
+    return {
+        "parallel_groups": parallel_groups,
+        "numbered_lists": numbered_lists,
+        "structured_tables": structured_tables,
+        "conditional_sections": conditional_sections,
+    }
+
+
 def scan_markdown(
     path: Path, rel: str
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
@@ -242,7 +398,7 @@ def scan_markdown(
             continue
         if in_fence or not stripped:
             continue
-        if kind in {"skill_entry", "agent_definition"} and DOC_BRANCH_RE.search(stripped):
+        if kind in {"skill_entry", "reference", "agent_definition"} and DOC_BRANCH_RE.search(stripped):
             doc_branches.append({
                 "file": rel,
                 "line": idx,
@@ -268,6 +424,12 @@ def scan_markdown(
             "span": f"L1-L{total}",
         }
 
+    excavated = (
+        _excavate_markdown_structures(lines, sections, rel)
+        if kind in {"skill_entry", "reference", "agent_definition"}
+        else {"parallel_groups": [], "numbered_lists": [], "structured_tables": [], "conditional_sections": []}
+    )
+
     md_info = {
         "file": rel,
         "kind": kind,
@@ -276,6 +438,7 @@ def scan_markdown(
         "sections": sections,
         "workflow_h2_sections": workflow_h2 if kind == "skill_entry" else [],
         "documented_fields": _extract_md_documented_fields(lines, rel),
+        "excavated_structures": excavated,
     }
     return md_info, doc_branches, subagent_invocations, agent_def
 
@@ -613,6 +776,11 @@ def scan_python(
     except SyntaxError as exc:
         doc = f"[SyntaxError: {exc}]"
 
+    audit_checks: list[dict[str, str]] = []
+    for idx, line in enumerate(src.splitlines(), 1):
+        for m_chk in CHECK_CALL_RE.finditer(line):
+            audit_checks.append({"name": m_chk.group(1), "line": f"L{idx}"})
+
     std_libs = sorted(m for m in imports if m in STDLIB_NAMES)
     internal_mods = sorted(m for m in imports if m not in STDLIB_NAMES and m in local_stems)
     third_party = sorted(m for m in imports if m not in STDLIB_NAMES and m not in local_stems)
@@ -630,6 +798,7 @@ def scan_python(
         "symbols": symbols,
         "io_signals": io_signals,
         "schema_count": len(schemas),
+        "audit_checks": audit_checks,
     }
     return py_info, branches, subagent_invocations, schemas
 
@@ -680,11 +849,33 @@ def _find_brace_block_end(lines: list[str], start_idx_0: int, is_shell: bool = F
     return min(start_idx_0 + 25, len(lines))
 
 
+def _classify_js_imports(imports: list[str]) -> tuple[list[str], list[str], list[str]]:
+    std_libs: list[str] = []
+    internal_mods: list[str] = []
+    third_party: list[str] = []
+    for imp in imports:
+        if imp.startswith("node:"):
+            if imp not in std_libs:
+                std_libs.append(imp)
+        elif imp.split("/")[0] in NODE_STDLIB_NAMES:
+            if imp not in std_libs:
+                std_libs.append(imp)
+        elif imp.startswith((".", "/")):
+            if imp not in internal_mods:
+                internal_mods.append(imp)
+        else:
+            pkg = "/".join(imp.split("/")[:2]) if imp.startswith("@") else imp.split("/")[0]
+            if pkg not in third_party:
+                third_party.append(pkg)
+    return sorted(std_libs), sorted(internal_mods), sorted(third_party)
+
+
 def scan_other_script(
     path: Path, rel: str
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Scan JS / TS / Shell scripts for functions, branches, and subagent calls."""
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    """Scan JS / TS / Shell scripts for functions, imports, audit checks, enum sets, branches, and subagents."""
+    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    lines = raw_text.splitlines()
     total = len(lines)
     ext = path.suffix.lower()
     symbols: dict[str, str] = {}
@@ -692,6 +883,8 @@ def scan_other_script(
     branches: list[dict[str, Any]] = []
     invocations: list[dict[str, Any]] = []
     imports: list[str] = []
+    audit_checks: list[dict[str, str]] = []
+    enum_sets: list[dict[str, Any]] = []
 
     is_shell = ext in {".sh", ".bash"}
     default_scope = "(script)" if is_shell else "(module)"
@@ -700,6 +893,25 @@ def scan_other_script(
         r"|^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>"
     )
     sh_fn_re = re.compile(r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{?")
+
+    if not is_shell:
+        # Extract top-level `const UPPER_SET = new Set(["a", "b"])` or `const UPPER_LIST = ["a", "b"]`
+        for m_set in re.finditer(
+            r"(?:export\s+)?const\s+([A-Z][A-Z0-9_]{2,})\s*=\s*(?:new\s+Set\s*\(\s*)?\[([^\]]{4,1200})\]",
+            raw_text,
+            re.S,
+        ):
+            vals = re.findall(r"""["'`]([A-Za-z0-9_\-:.]{2,48})["'`]""", m_set.group(2))
+            if len(vals) >= 2:
+                line_start = raw_text[: m_set.start()].count("\n") + 1
+                line_end = raw_text[: m_set.end()].count("\n") + 1
+                enum_sets.append({
+                    "file": rel,
+                    "name": m_set.group(1),
+                    "span": f"L{line_start}-L{line_end}",
+                    "count": len(vals),
+                    "values": vals[:30],
+                })
 
     # Pass 1: collect function line spans and imports
     for idx0, line in enumerate(lines):
@@ -716,6 +928,8 @@ def scan_other_script(
                 fn_ranges.append((fn_name, lineno, end_ln))
         else:
             m_imp = re.match(r"""^import\s+.*?from\s+['"]([^'"]+)['"]""", stripped)
+            if not m_imp:
+                m_imp = re.search(r"""\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)""", stripped)
             if m_imp and m_imp.group(1) not in imports:
                 imports.append(m_imp.group(1))
             m_fn = js_fn_re.match(stripped)
@@ -736,13 +950,16 @@ def scan_other_script(
                 best_len = e_ln - s_ln
         return best_name, best_span
 
-    # Pass 2: collect branches and subagent invocations with accurate enclosing scope
+    # Pass 2: collect branches, audit checks, and subagent invocations with accurate enclosing scope
     for idx0, line in enumerate(lines):
         lineno = idx0 + 1
         stripped = line.strip()
         if not stripped or stripped.startswith(("#!", "//")) or (is_shell and stripped.startswith("#")):
             continue
         sc_name, sc_span = _enclosing_scope(lineno)
+
+        for m_chk in CHECK_CALL_RE.finditer(stripped):
+            audit_checks.append({"name": m_chk.group(1), "line": f"L{lineno}", "symbol": sc_name})
 
         if is_shell:
             if re.match(r"^(if|elif|case)\b", stripped) or re.search(r"\bexit\s+[1-9]\d*\b", stripped):
@@ -763,12 +980,15 @@ def scan_other_script(
                     else ("except" if stripped.startswith("catch")
                           else ("match" if stripped.startswith("switch") else "if_elif"))
                 )
+                prio = _classify_branch_priority(kind, stripped)
+                if prio == "normal" and re.search(r"\.(?:expectations|flags|modes|features)\.has\s*\(", stripped):
+                    prio = "high"
                 branches.append({
                     "file": rel,
                     "symbol": sc_name,
                     "symbol_span": sc_span,
                     "kind": kind,
-                    "priority": _classify_branch_priority(kind, stripped),
+                    "priority": prio,
                     "span": f"L{lineno}-L{lineno}",
                     "condition": stripped[:110],
                 })
@@ -783,6 +1003,7 @@ def scan_other_script(
                 "snippet": stripped[:180],
             })
 
+    std_libs, internal_mods, third_party = ([], [], []) if is_shell else _classify_js_imports(imports)
     is_test = ".test." in path.name or ".spec." in path.name or path.name.startswith("test_")
     info = {
         "file": rel,
@@ -791,7 +1012,12 @@ def scan_other_script(
         "lines": total,
         "span": f"L1-L{total}",
         "imports": imports,
+        "std_libs": std_libs,
+        "internal_modules": internal_mods,
+        "third_party_libs": third_party,
         "symbols": symbols,
+        "audit_checks": audit_checks,
+        "enum_sets": enum_sets,
     }
     return info, branches, invocations
 
@@ -820,7 +1046,12 @@ def scan_config(path: Path, rel: str) -> tuple[dict[str, Any], list[dict[str, An
                             "targets": targets,
                             "snippet": stripped[:180],
                         })
-        if ext == ".json" and len(raw) < 2_000_000:
+        if ext in {".yaml", ".yml", ".toml"}:
+            for line in lines[:120]:
+                m_yk = re.match(r"^([A-Za-z_][A-Za-z0-9_\-]*)\s*[:=]", line)
+                if m_yk and m_yk.group(1) not in top_keys:
+                    top_keys.append(m_yk.group(1))
+        elif ext == ".json" and len(raw) < 2_000_000:
             try:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
@@ -850,7 +1081,7 @@ def scan_config(path: Path, rel: str) -> tuple[dict[str, Any], list[dict[str, An
         "ext": ext,
         "lines": total,
         "span": f"L1-L{total}",
-        "top_keys": top_keys,
+        "top_keys": top_keys[:30],
     }, invocations, schemas
 
 
@@ -928,12 +1159,40 @@ def scan_root(root: Path, include_tests: bool = False) -> dict[str, Any]:
             subagent_invocations.extend(s_invs)
             schema_definitions.extend(cfg_schemas)
 
-    all_third_party = sorted({lib for s in python_scripts for lib in s["third_party_libs"]})
+    all_third_party = sorted(
+        {lib for s in python_scripts for lib in s["third_party_libs"]}
+        | {lib for s in other_scripts for lib in s.get("third_party_libs", [])}
+    )
     detected_subagents = sorted(
         {d["name"] for d in subagent_defs}
         | {t for inv in subagent_invocations for t in inv.get("targets", [])}
     )
     high_priority_scopes = _build_high_priority_scopes(code_branches)
+
+    parallel_groups: list[dict[str, Any]] = []
+    numbered_lists: list[dict[str, Any]] = []
+    structured_tables: list[dict[str, Any]] = []
+    conditional_sections: list[dict[str, Any]] = []
+    for md in markdown_files:
+        ex = md.get("excavated_structures") or {}
+        parallel_groups.extend(ex.get("parallel_groups") or [])
+        numbered_lists.extend(ex.get("numbered_lists") or [])
+        structured_tables.extend(ex.get("structured_tables") or [])
+        conditional_sections.extend(ex.get("conditional_sections") or [])
+
+    script_audit_checks: list[dict[str, Any]] = []
+    script_enum_sets: list[dict[str, Any]] = []
+    for sc in [*python_scripts, *other_scripts]:
+        chks = sc.get("audit_checks") or []
+        es_list = sc.get("enum_sets") or []
+        if chks or es_list:
+            script_audit_checks.append({
+                "file": sc["file"],
+                "check_count": len(chks),
+                "checks": chks,
+                "enum_sets": {es["name"]: es["values"] for es in es_list if es.get("name")},
+            })
+        script_enum_sets.extend(es_list)
 
     return {
         "root": str(root),
@@ -947,6 +1206,10 @@ def scan_root(root: Path, include_tests: bool = False) -> dict[str, Any]:
             "code_branch_count": len(code_branches),
             "high_priority_scope_count": len(high_priority_scopes),
             "doc_branch_count": len(doc_branches),
+            "parallel_group_count": len(parallel_groups),
+            "numbered_list_count": len(numbered_lists),
+            "structured_table_count": len(structured_tables),
+            "script_audit_check_count": sum(x["check_count"] for x in script_audit_checks),
             "subagent_definition_count": len(subagent_defs),
             "subagent_invocation_count": len(subagent_invocations),
             "detected_subagents": detected_subagents,
@@ -956,6 +1219,14 @@ def scan_root(root: Path, include_tests: bool = False) -> dict[str, Any]:
         "other_scripts": other_scripts,
         "config_files": config_files,
         "schema_definitions": schema_definitions,
+        "detail_excavation": {
+            "parallel_groups": parallel_groups,
+            "numbered_lists": numbered_lists,
+            "structured_tables": structured_tables,
+            "conditional_sections": conditional_sections,
+            "script_audit_checks": script_audit_checks,
+            "script_enum_sets": script_enum_sets,
+        },
         "branch_signals": {
             "code_branches": code_branches,
             "high_priority_scopes": high_priority_scopes,

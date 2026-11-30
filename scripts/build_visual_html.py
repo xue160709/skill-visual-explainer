@@ -470,6 +470,100 @@ def _enrich_with_inventory(model: dict[str, Any], inv: dict[str, Any] | None) ->
     model["repo_files"] = final_repo
 
 
+def _expand_wildcard_scenarios(model: dict[str, Any]) -> None:
+    """Expand `"scenarios": ["*"]` on trunk edges to all named scenarios whose valid paths traverse them."""
+    scenarios = model.get("scenarios") or []
+    named_ids = [str(s["id"]) for s in scenarios if s.get("id") and s.get("id") != "all"]
+    edges = model.get("edges") or []
+    nodes = model.get("nodes") or []
+    if not named_ids or not edges or not any("*" in (e.get("scenarios") or []) for e in edges):
+        return
+
+    node_ids = {n["id"] for n in nodes if n.get("id")}
+    in_deg_non_loop = {nid: 0 for nid in node_ids}
+    out_deg_non_loop = {nid: 0 for nid in node_ids}
+    out_edges_by_node: dict[str, list[dict[str, Any]]] = {nid: [] for nid in node_ids}
+    for e in edges:
+        u, v = e.get("from", ""), e.get("to", "")
+        if u in node_ids and v in node_ids:
+            out_edges_by_node[u].append(e)
+            if e.get("style") != "loopback" and u != v:
+                in_deg_non_loop[v] += 1
+                out_deg_non_loop[u] += 1
+
+    entry_nodes = {nid for nid, d in in_deg_non_loop.items() if d == 0} or ({nodes[0]["id"]} if nodes else set())
+    terminal_nodes = {nid for nid, d in out_deg_non_loop.items() if d == 0}
+
+    expanded_by_idx: list[list[str]] = [
+        [s for s in (e.get("scenarios") or []) if s != "*"]
+        for e in edges
+    ]
+
+    for sid in named_ids:
+        explicit_idxs = {
+            idx for idx, e in enumerate(edges)
+            if sid in (e.get("scenarios") or []) and "*" not in (e.get("scenarios") or [])
+        }
+        if not explicit_idxs:
+            for idx, e in enumerate(edges):
+                if "*" in (e.get("scenarios") or []) and sid not in expanded_by_idx[idx]:
+                    expanded_by_idx[idx].append(sid)
+            continue
+
+        # Block wildcard sibling branches at decision nodes that already explicitly chose branch(es) for `sid`
+        nodes_with_explicit_out = {edges[idx]["from"] for idx in explicit_idxs if edges[idx].get("from") in node_ids}
+        allowed_idxs: set[int] = set()
+        for idx, e in enumerate(edges):
+            u, v = e.get("from", ""), e.get("to", "")
+            if u not in node_ids or v not in node_ids:
+                continue
+            sc_list = e.get("scenarios") or []
+            if sid in sc_list:
+                allowed_idxs.add(idx)
+            elif "*" in sc_list and u not in nodes_with_explicit_out:
+                allowed_idxs.add(idx)
+
+        fwd_adj: dict[str, list[tuple[str, int]]] = {nid: [] for nid in node_ids}
+        rev_adj: dict[str, list[tuple[str, int]]] = {nid: [] for nid in node_ids}
+        for idx in allowed_idxs:
+            u, v = edges[idx]["from"], edges[idx]["to"]
+            fwd_adj[u].append((v, idx))
+            rev_adj[v].append((u, idx))
+
+        fwd_vis: set[str] = set()
+        stack = list(entry_nodes)
+        while stack:
+            cur = stack.pop()
+            if cur in fwd_vis:
+                continue
+            fwd_vis.add(cur)
+            for nxt, _ in fwd_adj.get(cur, []):
+                if nxt not in fwd_vis:
+                    stack.append(nxt)
+
+        target_seeds = set(terminal_nodes) | {edges[idx]["to"] for idx in explicit_idxs} | {edges[idx]["from"] for idx in explicit_idxs}
+        bwd_vis: set[str] = set()
+        stack = list(target_seeds & node_ids)
+        while stack:
+            cur = stack.pop()
+            if cur in bwd_vis:
+                continue
+            bwd_vis.add(cur)
+            for prv, _ in rev_adj.get(cur, []):
+                if prv not in bwd_vis:
+                    stack.append(prv)
+
+        for idx in allowed_idxs:
+            if "*" in (edges[idx].get("scenarios") or []):
+                u, v = edges[idx]["from"], edges[idx]["to"]
+                if u in fwd_vis and v in bwd_vis and sid not in expanded_by_idx[idx]:
+                    expanded_by_idx[idx].append(sid)
+
+    for idx, e in enumerate(edges):
+        if "*" in (e.get("scenarios") or []):
+            e["scenarios"] = expanded_by_idx[idx] or list(named_ids[:1])
+
+
 def _estimate_lane_arch_counts(
     nodes: list[dict[str, Any]],
     edges: list[dict[str, Any]],
@@ -589,6 +683,7 @@ def _compute_layout(model: dict[str, Any]) -> tuple[int, int, list[dict[str, Any
         lane_h = max(188, lane_bottom_content - cur_y + lane_bottom_pad)
         for n in lnodes:
             max_right = max(max_right, n["_geom"]["x"] + n["_geom"]["w"] + 64)
+            n["_col_rank"] = n["_geom"]["col_rank"]
             n["bbox"] = {
                 "x": n["_geom"]["x"],
                 "y": n["_geom"]["y"],
@@ -617,16 +712,21 @@ def _compute_layout(model: dict[str, Any]) -> tuple[int, int, list[dict[str, Any
         members = [node_map[nid] for nid in (iso.get("node_ids") or []) if nid in node_map]
         if not members:
             continue
+        raw_title = str(iso.get("title", "上下文隔离边界")).strip()
         min_x = min(m["bbox"]["x"] for m in members) - 16
-        min_y = min(m["bbox"]["y"] for m in members) - 28
         max_x = max(m["bbox"]["x"] + m["bbox"]["w"] for m in members) + 16
+        box_w = max_x - min_x
+        title_lines = _wrap_svg_lines(f"🔒 {raw_title}", max_units=max(18.0, (box_w - 24) / 5.8), max_lines=2)
+        top_pad = 42 if len(title_lines) >= 2 else 28
+        min_y = min(m["bbox"]["y"] for m in members) - top_pad
         max_y = max(m["bbox"]["y"] + m["bbox"]["h"] for m in members) + 14
         iso_geoms.append({
             "id": iso.get("id", "iso"),
-            "title": iso.get("title", "上下文隔离边界"),
+            "title": raw_title,
+            "title_lines": title_lines,
             "x": min_x,
             "y": min_y,
-            "w": max_x - min_x,
+            "w": box_w,
             "h": max_y - min_y,
         })
 
@@ -653,10 +753,12 @@ def _render_edge_svg(
     edge: dict[str, Any],
     node_map: dict[str, dict[str, Any]],
     all_nodes: list[dict[str, Any]],
+    lane_map: dict[str, dict[str, Any]],
     top_arch_idx: int,
     bot_arch_idx: int,
     out_deg: int = 1,
     in_deg: int = 1,
+    corridor_idx: int = 0,
 ) -> tuple[str, dict[str, Any] | None, str]:
     src = node_map.get(edge.get("from", ""))
     dst = node_map.get(edge.get("to", ""))
@@ -667,6 +769,8 @@ def _render_edge_svg(
     db = dst["bbox"]
     scx, scy = sb["x"] + sb["w"] / 2, sb["y"] + sb["h"] / 2
     dcx, dcy = db["x"] + db["w"] / 2, db["y"] + db["h"] / 2
+    src_rank = int(src.get("_col_rank", 0))
+    dst_rank = int(dst.get("_col_rank", 0))
 
     role = edge.get("role", "ai")
     if role == "sink":
@@ -674,22 +778,21 @@ def _render_edge_svg(
     pal = ROLE_PALETTE.get(role, ROLE_PALETTE["ai"])
     style = edge.get("style", "solid")
     same_lane = src["lane"] == dst["lane"]
-    is_loopback = style == "loopback" or (same_lane and db["x"] + db["w"] <= sb["x"] + 12)
+    is_loopback = style == "loopback" or (same_lane and (dst_rank < src_rank or (dst_rank == src_rank and src["id"] == dst["id"])))
 
-    span_left = min(sb["x"], db["x"])
-    span_right = max(sb["x"] + sb["w"], db["x"] + db["w"])
-    gap_left = min(sb["x"] + sb["w"], db["x"] + db["w"]) + 8
-    gap_right = max(sb["x"], db["x"]) - 8
+    min_rk, max_rk = min(src_rank, dst_rank), max(src_rank, dst_rank)
     spanned_lane_nodes = [
         n for n in all_nodes
         if n["lane"] == src["lane"]
-        and n["bbox"]["x"] + n["bbox"]["w"] >= span_left
-        and n["bbox"]["x"] <= span_right
+        and min_rk <= int(n.get("_col_rank", 0)) <= max_rk
     ]
-    has_intermediate_in_lane = same_lane and gap_right > gap_left and any(
+    band_y_lo = min(scy, dcy) - 36
+    band_y_hi = max(scy, dcy) + 36
+    has_intermediate_in_lane = same_lane and (dst_rank - src_rank >= 2) and any(
         n["id"] not in {src["id"], dst["id"]}
-        and n["bbox"]["x"] < gap_right
-        and n["bbox"]["x"] + n["bbox"]["w"] > gap_left
+        and src_rank < int(n.get("_col_rank", -1)) < dst_rank
+        and n["bbox"]["y"] <= band_y_hi
+        and (n["bbox"]["y"] + n["bbox"]["h"]) >= band_y_lo
         for n in spanned_lane_nodes
     )
 
@@ -728,7 +831,41 @@ def _render_edge_svg(
         d_path = f"M {x1:.1f} {y1:.1f} C {x1:.1f} {mid_y:.1f}, {x2:.1f} {mid_y:.1f}, {x2:.1f} {y2:.1f}"
         lx, ly = (x1 + x2) / 2, mid_y
     elif dcx < scx:
-        if abs(dcy - scy) > 90:
+        src_lg = lane_map.get(src["lane"])
+        dst_lg = lane_map.get(dst["lane"])
+        if not same_lane and dcy > scy and src_lg and dst_lg:
+            # Route cleanly along inter-lane corridor so resetting next swimlane to col=0 never slices across nodes
+            src_bot = src_lg["y"] + src_lg["h"]
+            dst_top = dst_lg["y"]
+            x1, y1 = scx, sb["y"] + sb["h"]
+            if abs(dst_top - src_bot) <= 44:
+                gy = (src_bot + dst_top) / 2.0 + ((corridor_idx % 3) - 1) * 4.0
+                x2, y2 = dcx, db["y"]
+                r = min(14.0, abs(x1 - x2) / 3.0, max(4.0, gy - y1 - 2.0), max(4.0, y2 - gy - 2.0))
+                d_path = (
+                    f"M {x1:.1f} {y1:.1f} L {x1:.1f} {gy - r:.1f} "
+                    f"Q {x1:.1f} {gy:.1f} {x1 - r:.1f} {gy:.1f} "
+                    f"L {x2 + r:.1f} {gy:.1f} "
+                    f"Q {x2:.1f} {gy:.1f} {x2:.1f} {gy + r:.1f} "
+                    f"L {x2:.1f} {y2:.1f}"
+                )
+                lx, ly = (x1 + x2) / 2.0, gy
+            else:
+                gy = src_bot + 13.0
+                mx = 30.0 + (corridor_idx % 3) * 5.0
+                x2, y2 = db["x"], dcy
+                r = 11.0
+                d_path = (
+                    f"M {x1:.1f} {y1:.1f} L {x1:.1f} {gy - r:.1f} "
+                    f"Q {x1:.1f} {gy:.1f} {x1 - r:.1f} {gy:.1f} "
+                    f"L {mx + r:.1f} {gy:.1f} "
+                    f"Q {mx:.1f} {gy:.1f} {mx:.1f} {gy + r:.1f} "
+                    f"L {mx:.1f} {y2 - r:.1f} "
+                    f"Q {mx:.1f} {y2:.1f} {mx + r:.1f} {y2:.1f} "
+                    f"L {x2:.1f} {y2:.1f}"
+                )
+                lx, ly = (x1 + mx) / 2.0, gy
+        elif abs(dcy - scy) > 90:
             x1, y1 = scx, (sb["y"] + sb["h"] if dcy > scy else sb["y"])
             x2, y2 = dcx, (db["y"] if dcy > scy else db["y"] + db["h"])
             mid_y = (y1 + y2) / 2
@@ -836,8 +973,8 @@ def _render_node_svg(node: dict[str, Any], node_scenarios: set[str]) -> str:
     title = str(node.get("title") or node["id"])
     inner_px = max(84, w - 28)
     title_max_u = inner_px / 6.8
-    sub_max_u = inner_px / 5.9 if shape != "diamond" else (w * 0.56) / 5.6
-    sub_lines = _wrap_svg_lines(node.get("subtitle", ""), max_units=sub_max_u, max_lines=2)
+    sub_max_u = inner_px / 5.9 if shape != "diamond" else (w * 0.60) / 5.5
+    sub_lines = _wrap_svg_lines(node.get("subtitle", ""), max_units=sub_max_u, max_lines=1 if shape == "diamond" else 2)
     tip_svg = f"<title>{_esc(badge)} · {_esc(title)}&#10;{_esc(node.get('subtitle', ''))}</title>"
 
     if shape == "diamond":
@@ -1144,6 +1281,7 @@ def build_html(
     source_root: Path | None = None,
 ) -> tuple[str, str]:
     _enrich_with_inventory(model, inv)
+    _expand_wildcard_scenarios(model)
     canvas_w, canvas_h, lane_geoms, iso_geoms = _compute_layout(model)
 
     meta = model.get("meta") or {}
@@ -1168,6 +1306,7 @@ def build_html(
         model["scenarios"] = scenarios
 
     node_map = {n["id"]: n for n in nodes}
+    lane_map = {lg["id"]: lg for lg in lane_geoms}
     node_scenarios: dict[str, set[str]] = {n["id"]: set(n.get("scenarios") or []) for n in nodes}
     for e in edges:
         es = set(e.get("scenarios") or [])
@@ -1189,11 +1328,17 @@ def build_html(
 
     isos_svg = []
     for ig in iso_geoms:
+        t_lines = ig.get("title_lines") or [f"🔒 {ig['title']}"]
+        t_svg = "".join(
+            f'<text x="{ig["x"] + 12}" y="{ig["y"] + 16 + idx * 13}" font-size="10.2" font-weight="700" fill="#6d28d9">{_esc(ln_txt)}</text>'
+            for idx, ln_txt in enumerate(t_lines[:2])
+        )
         isos_svg.append(
             f'<g class="isolation-box">'
+            f'<title>{_esc(ig["title"])}</title>'
             f'<rect x="{ig["x"]}" y="{ig["y"]}" width="{ig["w"]}" height="{ig["h"]}" rx="16" '
             f'fill="#eef2ff" fill-opacity="0.34" stroke="#7c3aed" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="7 5"/>'
-            f'<text x="{ig["x"] + 12}" y="{ig["y"] + 16}" font-size="10.2" font-weight="700" fill="#6d28d9">🔒 {_esc(ig["title"])}</text>'
+            f"{t_svg}"
             f"</g>"
         )
 
@@ -1207,18 +1352,25 @@ def build_html(
     label_specs: list[dict[str, Any]] = []
     top_arch_by_lane: dict[str, int] = {}
     bot_arch_by_lane: dict[str, int] = {}
+    corridor_idx = 0
     for e in edges:
         src = node_map.get(e.get("from", ""))
+        dst = node_map.get(e.get("to", ""))
         lane_key = src["lane"] if src else "default"
+        is_cross_corridor = bool(src and dst and src["lane"] != dst["lane"])
         p_svg, l_spec, arch_used = _render_edge_svg(
             e,
             node_map,
             nodes,
+            lane_map,
             top_arch_idx=top_arch_by_lane.get(lane_key, 0),
             bot_arch_idx=bot_arch_by_lane.get(lane_key, 0),
             out_deg=out_deg_map.get(e.get("from", ""), 1),
             in_deg=in_deg_map.get(e.get("to", ""), 1),
+            corridor_idx=corridor_idx,
         )
+        if is_cross_corridor:
+            corridor_idx += 1
         edges_svg.append(p_svg)
         if l_spec is not None:
             label_specs.append(l_spec)
@@ -1229,6 +1381,8 @@ def build_html(
 
     edge_labels_svg = _resolve_and_render_edge_labels(label_specs, nodes)
     nodes_svg = [_render_node_svg(n, node_scenarios.get(n["id"], set())) for n in nodes]
+    for n in nodes:
+        n.pop("_col_rank", None)
 
     fields_cnt = len(model.get("fields") or [])
     repo_cnt = len(model.get("repo_files") or [])
@@ -1265,6 +1419,7 @@ def main() -> int:
     ap.add_argument("--out-md", type=Path, default=None, help="Optional output path for the ultra-compact Mermaid + Markdown AI brief")
     ap.add_argument("--inventory", type=Path, default=None, help="Optional skill_inventory.json for automatic metadata enrichment")
     ap.add_argument("--source-root", type=Path, default=None, help="Optional source root directory for embedding clickable line-range source snippets")
+    ap.add_argument("--verify", action="store_true", help="Run hard-gate verification in-process right after compiling (one-shot build + verify)")
     ap.add_argument("--lenient", action="store_true", help="Skip strict unknown-key preflight validation on skill_model.json")
     args = ap.parse_args()
 
@@ -1311,20 +1466,25 @@ def main() -> int:
         args.out_md.write_text(brief_md, encoding="utf-8")
         md_written = str(args.out_md)
 
-    print(
-        json.dumps(
-            {
-                "written": str(args.out),
-                "written_md": md_written,
-                "bytes": len(html_out.encode("utf-8")),
-                "nodes": len(model.get("nodes") or []),
-                "edges": len(model.get("edges") or []),
-                "fields": len(model.get("fields") or []),
-                "repo_files": len(model.get("repo_files") or []),
-            },
-            ensure_ascii=False,
-        )
-    )
+    summary_out: dict[str, Any] = {
+        "written": str(args.out),
+        "written_md": md_written,
+        "bytes": len(html_out.encode("utf-8")),
+        "nodes": len(model.get("nodes") or []),
+        "edges": len(model.get("edges") or []),
+        "fields": len(model.get("fields") or []),
+        "repo_files": len(model.get("repo_files") or []),
+    }
+
+    if args.verify:
+        sys.path.insert(0, str(Path(__file__).parent))
+        import verify_html as verifier_mod
+        vres = verifier_mod.verify(args.out, inventory_path=args.inventory)
+        summary_out["verify"] = vres
+        print(json.dumps(summary_out, ensure_ascii=False, indent=2))
+        return 0 if vres["ok"] else 1
+
+    print(json.dumps(summary_out, ensure_ascii=False))
     return 0
 
 

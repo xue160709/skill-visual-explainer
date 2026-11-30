@@ -21,8 +21,10 @@ Validates completeness, topological soundness, and source-line truthfulness acro
        against real file line counts AND real AST function line spans in `skill_inventory.json`.
   6. Deep Inventory Coverage & Routing Branch Reconciliation check (with --inventory):
      - 100% of core Skill MDs, references, agent defs, configs, and scripts in View 3;
-     - Every SKILL.md, agent def, and workflow script bound to >=1 canvas node;
+     - Every SKILL.md, reference MD, agent def, and workflow script bound to >=1 canvas node;
+     - Rejects lazy full-file blanket citations (e.g. citing only L1-LN on multi-section docs);
      - SKILL.md workflow H2 section line-span coverage;
+     - Deep-excavation warnings when parallel taxonomies/modes or heavy audit scripts are folded;
      - Real subagents & high-priority business routing scopes 100% accounted for.
 
 Usage:
@@ -96,7 +98,7 @@ def _verify_scenario_connectivity(
     for sid in sorted(named_scen_ids):
         s_edges = [
             e for e in edges
-            if sid in (e.get("scenarios") or [])
+            if (sid in (e.get("scenarios") or []) or "*" in (e.get("scenarios") or []))
             and e.get("from") in in_deg_full
             and e.get("to") in in_deg_full
         ]
@@ -237,7 +239,8 @@ def _verify_model_structure_and_logic(model: dict[str, Any], errors: list[str], 
             in_deg_non_loop[dst] += 1
         out_edges_by_node[src].append(e)
 
-        escen = [s for s in (e.get("scenarios") or []) if s != "all"]
+        raw_escen = [s for s in (e.get("scenarios") or []) if s != "all"]
+        escen = sorted(named_scen_ids) if "*" in raw_escen else raw_escen
         if not escen:
             errors.append(f"Edge '{eid}' ({src} -> {dst}) is not bound to any specific simulation scenario (scenarios[] cannot be empty).")
         else:
@@ -375,7 +378,6 @@ def _check_inventory_coverage(
     for md in inv.get("markdown_files", []):
         if md.get("kind") in {"skill_entry", "reference", "agent_definition"}:
             core_view3_files.append(md["file"])
-        if md.get("kind") in {"skill_entry", "agent_definition"}:
             must_bind_canvas_files.append(md["file"])
     for py in inv.get("python_scripts", []):
         core_view3_files.append(py["file"])
@@ -413,6 +415,7 @@ def _check_inventory_coverage(
 
     exempt_utils = set(((model or {}).get("meta") or {}).get("unreferenced_utility_files") or [])
     canvas_bound_files: set[str] = set()
+    node_ids_by_file: dict[str, set[str]] = {}
     node_file_spans: dict[str, list[tuple[int, int]]] = {}
     referenced_scopes: set[str] = set()
 
@@ -438,6 +441,7 @@ def _check_inventory_coverage(
                             f"Hallucinated/out-of-bounds line range in node '{nid}': '{f_tok}:L{s_ln}-L{e_ln}' (real lines: {real_ln})."
                         )
                     canvas_bound_files.add(matched["file"])
+                    node_ids_by_file.setdefault(matched["file"], set()).add(nid)
                     node_file_spans.setdefault(matched["file"], []).append((s_ln, e_ln))
 
         for cref in n.get("code_refs") or []:
@@ -449,6 +453,7 @@ def _check_inventory_coverage(
                 mfile = matched["file"]
                 real_ln = matched["lines"]
                 canvas_bound_files.add(mfile)
+                node_ids_by_file.setdefault(mfile, set()).add(nid)
                 csp = _parse_span(cref.get("span", ""))
                 if csp and real_ln > 0 and (csp[0] < 1 or csp[1] < csp[0] or csp[1] > real_ln):
                     errors.append(
@@ -484,24 +489,95 @@ def _check_inventory_coverage(
     ]
     if unbound_core:
         errors.append(
-            f"Core SKILL.md / agent / script files are listed only in View 3 or omitted from canvas workflow nodes: {unbound_core}"
+            f"Core SKILL.md / reference / agent / script files are listed only in View 3 or omitted from canvas workflow nodes (bind each file to >=1 node via skill_logic.entry_ref / reference_refs / code_refs, or justify in meta.unreferenced_utility_files): {unbound_core}"
         )
 
-    # 2. SKILL.md workflow H2 section coverage check
+    # 2. SKILL.md workflow H2 section coverage & anti-blanket-citation check
     uncovered_h2: list[str] = []
     for md in inv.get("markdown_files", []):
+        mfile = md["file"]
+        if mfile in exempt_utils:
+            continue
+        real_ln = int(md.get("lines") or 0)
+        raw_spans = list(node_file_spans.get(mfile, []))
+        sections = md.get("sections") or []
+
+        # Reject lazy full-file blanket citations (e.g. L1-LN) on multi-section docs (>=60 lines & >=3 sections)
+        if raw_spans and real_ln >= 60 and len(sections) >= 3:
+            granular_spans = [
+                sp for sp in raw_spans
+                if (sp[1] - sp[0] + 1) < int(real_ln * 0.85)
+            ]
+            if not granular_spans:
+                errors.append(
+                    f"Blanket whole-file citation on '{mfile}' (only cited as {raw_spans}); cite section-level line ranges from skill_inventory.json sections[] on the corresponding workflow nodes instead of folding the entire document into one black-box citation."
+                )
+
         if md.get("kind") != "skill_entry":
             continue
-        mfile = md["file"]
-        covered_spans = list(node_file_spans.get(mfile, []))
-        for h2 in md.get("workflow_h2_sections") or []:
+        wf_h2s = md.get("workflow_h2_sections") or []
+        covered_spans = (
+            [sp for sp in raw_spans if (sp[1] - sp[0] + 1) < max(45, int(real_ln * 0.85))]
+            if (len(wf_h2s) >= 2 and real_ln >= 60)
+            else raw_spans
+        )
+        for h2 in wf_h2s:
             hsp = _parse_span(h2["span"])
             if hsp and not any(_spans_overlap(hsp, cs) for cs in covered_spans):
                 uncovered_h2.append(f"{mfile} -> '## {h2['title']}' ({h2['span']})")
     if uncovered_h2:
         errors.append(
-            f"SKILL.md workflow H2 section(s) not covered by any canvas node's skill_logic line spans: {uncovered_h2}"
+            f"SKILL.md workflow H2 section(s) not covered by any canvas node's granular skill_logic line spans: {uncovered_h2}"
         )
+
+    # 2b. Deep-excavation checks (detect folded parallel taxonomies, multi-step frameworks, or heavy audit scripts)
+    detail_exc = inv.get("detail_excavation") or {}
+    excavation_warnings: list[str] = []
+    for pg in detail_exc.get("parallel_groups") or []:
+        gfile = str(pg.get("file", ""))
+        ptitle = str(pg.get("parent_title", ""))
+        cnt = int(pg.get("count") or 0)
+        if not gfile or gfile in exempt_utils or cnt < 3 or re.search(r"(反模式|anti-pattern)", ptitle, re.I):
+            continue
+        bound_n = len(node_ids_by_file.get(gfile, set()))
+        if 0 < bound_n < min(cnt, 3):
+            item_titles = [it.get("title", "") for it in (pg.get("items") or [])[:6]]
+            msg = (
+                f"Deep-excavation check: '{gfile}' defines {cnt} parallel items under '{pg.get('parent_title')}' "
+                f"({item_titles}), but only {bound_n} canvas node(s) cite '{gfile}'. "
+                f"Verify whether each category/mode/slot should be expanded into distinct nodes instead of folded."
+            )
+            warnings.append(msg)
+            excavation_warnings.append(msg)
+
+    for nl in detail_exc.get("numbered_lists") or []:
+        nfile = str(nl.get("file", ""))
+        cnt = int(nl.get("count") or 0)
+        if not nfile or nfile in exempt_utils or cnt < 4:
+            continue
+        bound_n = len(node_ids_by_file.get(nfile, set()))
+        if 0 < bound_n <= 1:
+            msg = (
+                f"Deep-excavation check: '{nfile}' ({nl.get('span')}) defines a {cnt}-item ordered framework under "
+                f"'{nl.get('section_title')}', but '{nfile}' is bound to only {bound_n} node. "
+                f"Ensure internal thinking frameworks or generation pipelines are unpacked onto the canvas."
+            )
+            warnings.append(msg)
+            excavation_warnings.append(msg)
+
+    for sc_chk in detail_exc.get("script_audit_checks") or []:
+        sfile = str(sc_chk.get("file", ""))
+        chk_cnt = int(sc_chk.get("check_count") or 0)
+        if not sfile or sfile in exempt_utils or chk_cnt < 10:
+            continue
+        bound_n = len(node_ids_by_file.get(sfile, set()))
+        if 0 < bound_n <= 1:
+            msg = (
+                f"Deep-excavation check: script '{sfile}' enforces {chk_cnt} distinct audit/gate checks, "
+                f"but is represented as only 1 node on canvas. Consider unboxing into 2-4 dimension-specific gate nodes inside an isolation_box."
+            )
+            warnings.append(msg)
+            excavation_warnings.append(msg)
 
     # 3. Subagent coverage (only enforced when real definitions or explicit target names exist)
     sub_block = inv.get("subagents") or {}
@@ -592,6 +668,7 @@ def _check_inventory_coverage(
         "diamond_nodes_count": polygon_count,
         "extracted_schema_fields_total": len(expected_schema_fields),
         "high_priority_scopes_reconciled": f"{len(high_scopes) - len(unaccounted_scopes)}/{len(high_scopes)}",
+        "deep_excavation_warnings_count": len(excavation_warnings),
     }
 
 
