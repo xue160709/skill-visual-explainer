@@ -27,9 +27,17 @@ skill-visual-explainer/
     └── verify_html.py            # 六项完整性与拓扑交叉校验器
 ```
 
-## 安装为本地 Agent Skill
+## 安装方式
 
-将本仓库软链或复制到你的 Agent Skills 目录即可（以 Antigravity / Gemini 为例）：
+### 方式一：通过 Vercel `skills` CLI 一键安装（推荐）
+
+支持 Claude Code、Cursor、Codex、Antigravity 等兼容 Agent Skills 开放标准的工具：
+
+```bash
+npx skills add xue160709/skill-visual-explainer
+```
+
+### 方式二：本地软链安装
 
 ```bash
 ln -s /Volumes/macOS/Github/skill-visual-explainer ~/.gemini/config/skills/skill-visual-explainer

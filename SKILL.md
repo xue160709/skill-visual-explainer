@@ -32,12 +32,14 @@ description: >-
 
 ## 标准五步工作流
 
+> 以下命令中的 `<skill-dir>` 均指**本 `SKILL.md` 所在的 Skill 根目录**（通过 `npx skills add` 安装后可能是 `.agents/skills/skill-visual-explainer`、`.claude/skills/skill-visual-explainer` 或 `~/.gemini/config/skills/skill-visual-explainer`）。
+
 ### 第 1 步：确定性扫描目标仓库（拿实测行号、Schema、读写流与分支作用域）
 
 运行只读扫描脚本（纯 Python 标准库）：
 
 ```bash
-python3 /Users/xuezhirong/.gemini/config/skills/skill-visual-explainer/scripts/scan_skill_repo.py \
+python3 <skill-dir>/scripts/scan_skill_repo.py \
   <目标 Skill 目录或仓库根目录> \
   --out /tmp/skill_inventory.json
 ```
@@ -68,7 +70,7 @@ python3 /Users/xuezhirong/.gemini/config/skills/skill-visual-explainer/scripts/s
 运行内置编译器生成目标 HTML（默认输出到 `<目标仓库>/docs/<skill-name>-visual.html`，可同时传 `--out-md` 伴生输出极简 Mermaid + 步骤表 Markdown，方便直接喂给其他 AI 排障）：
 
 ```bash
-python3 /Users/xuezhirong/.gemini/config/skills/skill-visual-explainer/scripts/build_visual_html.py \
+python3 <skill-dir>/scripts/build_visual_html.py \
   /tmp/skill_model.json \
   --out <输出路径.html> \
   --out-md <可选极简流程摘要.md> \
@@ -80,7 +82,7 @@ python3 /Users/xuezhirong/.gemini/config/skills/skill-visual-explainer/scripts/b
 ### 第 5 步：运行硬门禁校验（`errors == []` 方可交付）
 
 ```bash
-python3 /Users/xuezhirong/.gemini/config/skills/skill-visual-explainer/scripts/verify_html.py \
+python3 <skill-dir>/scripts/verify_html.py \
   <输出路径.html> \
   --inventory /tmp/skill_inventory.json
 ```
