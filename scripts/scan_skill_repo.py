@@ -56,7 +56,12 @@ DOC_BRANCH_RE = re.compile(
 )
 
 SUBAGENT_CALL_RE = re.compile(
-    r"\b(invoke_subagent|define_subagent|send_message|manage_subagents|run_workflow|subagent_type|Task\s*\(|Agent\s*\(|parallel\s*\(|swarm)\b|(?:子代理|委派给|派发给|并行子|worker)",
+    r"\b(invoke_subagent|define_subagent|send_message|manage_subagents|run_workflow|subagent_type|Task\s*\(|Agent\s*\(|swarm)\b",
+    re.I,
+)
+
+MD_SUBAGENT_DIRECTIVE_RE = re.compile(
+    r"\b(invoke_subagent|define_subagent|run_workflow|subagent_type)\b|(?:派发|委派给?|启动|并行调用).{0,14}(?:子代理|subagent)",
     re.I,
 )
 
@@ -65,15 +70,35 @@ SUBAGENT_NAME_PATTERNS = [
     re.compile(r"""(?:invoke_subagent|define_subagent)\s*\([^)]*?["'`]([A-Za-z0-9_\-]{2,40})["'`]"""),
 ]
 
-BUSINESS_COND_RE = re.compile(
-    r"\b(mode|type|kind|route|status|state|stage|phase|role|level|score|valid|error|err|fail|retry|fallback|strict|inventory|subagent|schema|version)\b",
+BUSINESS_ROUTE_RE = re.compile(
+    r"\b(mode|route|routing|kind|stage|phase|role|strategy|action|subagent|workflow|archetype|paper_type|skill_type|dispatch)\b",
+    re.I,
+)
+
+WORKFLOW_H2_HINT_RE = re.compile(
+    r"(工作流|流程|步骤|阶段|步[:：\s]|阶段[一二三四五六七八九十\d]|step\s*\d|stage\s*\d|phase\s*\d|workflow|pipeline|walkthrough)",
     re.I,
 )
 
 NON_WORKFLOW_H2_RE = re.compile(
-    r"^(license|changelog|更新日志|版本历史|致谢|参考链接|附录[:：]?\s*目录)$",
+    r"^(?:(?:\d+|[一二三四五六七八九十]+)[\.\、\s]+)?("
+    r"license|changelog|更新日志|版本历史|致谢|参考链接|附录.*"
+    r"|.*(?:红线|原则|准则|禁忌|须知|防呆约束).*"
+    r"|核心特性.*|功能特性.*|效果预览.*|目录结构.*|文件结构.*|项目结构.*"
+    r"|安装.*|前置条件.*|环境准备.*|环境要求.*|依赖.*|配置说明.*"
+    r"|常见问题.*|faq|注意事项.*|何时使用.*|适用场景.*|交付规范.*|输出规范.*"
+    r"|when\s+to\s+use|overview|prerequisites|installation|setup"
+    r"|.*(?:redlines?|principles?|guidelines?|heuristics?|constraints?|rules?|directory\s+structure|troubleshooting).*"
+    r")$",
     re.I,
 )
+
+
+def _is_workflow_h2(title: str) -> bool:
+    t = title.strip()
+    if WORKFLOW_H2_HINT_RE.search(t):
+        return True
+    return not bool(NON_WORKFLOW_H2_RE.match(t))
 
 ARTIFACT_STR_RE = re.compile(
     r"([A-Za-z0-9_./\-\*]+\.(?:json|jsonl|sqlite|db|tsv|csv|yaml|yml|md|html))",
@@ -204,7 +229,7 @@ def scan_markdown(
     workflow_h2 = [
         {"title": s["title"], "span": s["span"]}
         for s in sections
-        if s["level"] == 2 and not NON_WORKFLOW_H2_RE.match(s["title"])
+        if s["level"] == 2 and _is_workflow_h2(s["title"])
     ]
 
     doc_branches: list[dict[str, Any]] = []
@@ -215,9 +240,9 @@ def scan_markdown(
         if stripped.startswith("```"):
             in_fence = not in_fence
             continue
-        if not stripped:
+        if in_fence or not stripped:
             continue
-        if not in_fence and DOC_BRANCH_RE.search(stripped):
+        if kind in {"skill_entry", "agent_definition"} and DOC_BRANCH_RE.search(stripped):
             doc_branches.append({
                 "file": rel,
                 "line": idx,
@@ -225,7 +250,7 @@ def scan_markdown(
                 "section": _find_section_for_line(sections, idx),
                 "snippet": stripped[:160],
             })
-        if SUBAGENT_CALL_RE.search(stripped):
+        if kind in {"skill_entry", "agent_definition"} and MD_SUBAGENT_DIRECTIVE_RE.search(stripped):
             subagent_invocations.append({
                 "file": rel,
                 "line": idx,
@@ -347,23 +372,94 @@ def _extract_python_io_signals(tree: ast.Module) -> dict[str, list[str]]:
 
 
 def _classify_branch_priority(kind: str, cond: str) -> str:
-    if kind in {"match", "raise", "fail_return", "cli_option"}:
+    """Only promote genuine multi-way business/routing decisions to high priority.
+
+    Low-level defensive guards (`except`, `raise`, `return 1`, `add_argument`) remain
+    recorded as `normal` branches so `high_priority_scopes` reflects real architecture
+    routing rather than forcing boilerplate accounting.
+    """
+    if kind == "match":
         return "high"
-    if kind == "except":
-        return "high"
-    if kind == "if_elif" and BUSINESS_COND_RE.search(cond):
-        return "high"
+    if kind == "if_elif" and BUSINESS_ROUTE_RE.search(cond):
+        if not cond.startswith(("isinstance(", "hasattr(")):
+            return "high"
     return "normal"
 
 
+def _iter_scope_nodes(stmts: list[ast.stmt]):
+    """Yield AST nodes within `stmts` without descending into nested function or class defs."""
+    stack: list[ast.AST] = list(reversed(stmts))
+    while stack:
+        cur = stack.pop()
+        yield cur
+        for child in reversed(list(ast.iter_child_nodes(cur))):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            stack.append(child)
+
+
+def _collect_python_scopes(tree: ast.Module, total_lines: int) -> list[tuple[str, str, list[ast.stmt], bool]]:
+    """Return `(scope_name, span, direct_stmts, register_symbol)` across module, classes, and functions."""
+    scopes: list[tuple[str, str, list[ast.stmt], bool]] = []
+
+    def visit_fn(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, prefix: str = "") -> None:
+        fq_name = f"{prefix}.{fn_node.name}" if prefix else fn_node.name
+        end = getattr(fn_node, "end_lineno", fn_node.lineno)
+        scopes.append((fq_name, f"L{fn_node.lineno}-L{end}", fn_node.body, True))
+        for stmt in _iter_scope_nodes(fn_node.body):
+            # Check direct child statements of blocks inside fn_node for nested defs
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    visit_fn(child, fq_name)
+        for direct in fn_node.body:
+            if isinstance(direct, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit_fn(direct, fq_name)
+
+    top_exec_stmts: list[ast.stmt] = []
+    for idx, top in enumerate(tree.body):
+        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            visit_fn(top)
+        elif isinstance(top, ast.ClassDef):
+            c_end = getattr(top, "end_lineno", top.lineno)
+            non_methods = [s for s in top.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+            scopes.append((top.name, f"L{top.lineno}-L{c_end}", non_methods, True))
+            for item in top.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    visit_fn(item, top.name)
+        elif isinstance(top, (ast.Import, ast.ImportFrom)):
+            continue
+        elif idx == 0 and isinstance(top, ast.Expr) and isinstance(top.value, ast.Constant) and isinstance(top.value.value, str):
+            # Module docstring
+            continue
+        else:
+            top_exec_stmts.append(top)
+
+    if top_exec_stmts:
+        s_ln = getattr(top_exec_stmts[0], "lineno", 1)
+        e_ln = max(getattr(s, "end_lineno", getattr(s, "lineno", total_lines)) for s in top_exec_stmts)
+        scopes.append(("<module>", f"L{s_ln}-L{e_ln}", top_exec_stmts, False))
+
+    # Deduplicate nested function visits while preserving order
+    seen_names: set[tuple[str, str]] = set()
+    deduped: list[tuple[str, str, list[ast.stmt], bool]] = []
+    for item in scopes:
+        key = (item[0], item[1])
+        if key not in seen_names:
+            seen_names.add(key)
+            deduped.append(item)
+    return deduped
+
+
 def _extract_python_branches(
-    tree: ast.Module, rel: str
+    scopes: list[tuple[str, str, list[ast.stmt], bool]], rel: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     branches: list[dict[str, Any]] = []
     subagent_invocations: list[dict[str, Any]] = []
 
-    def inspect_scope(scope_name: str, scope_span: str, body: list[ast.stmt]):
-        for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+    for scope_name, scope_span, body, _ in scopes:
+        if not body:
+            continue
+        for node in _iter_scope_nodes(body):
             lineno = getattr(node, "lineno", None)
             end_lineno = getattr(node, "end_lineno", lineno)
             if lineno is None:
@@ -372,6 +468,7 @@ def _extract_python_branches(
             if isinstance(node, ast.If):
                 cond = _safe_unparse(node.test)
                 if cond in {'__name__ == "__main__"', "__name__ == '__main__'"}:
+                    # Still inspect body of `if __name__ == "__main__":` for CLI/top-level branches
                     continue
                 kind = "if_elif" if node.orelse else "if"
                 branches.append({
@@ -402,7 +499,7 @@ def _extract_python_branches(
                     "symbol": scope_name,
                     "symbol_span": scope_span,
                     "kind": "except",
-                    "priority": "high",
+                    "priority": "normal",
                     "span": f"L{lineno}-L{end_lineno}",
                     "condition": f"except {exc_type}",
                 })
@@ -413,7 +510,7 @@ def _extract_python_branches(
                     "symbol": scope_name,
                     "symbol_span": scope_span,
                     "kind": "raise",
-                    "priority": "high",
+                    "priority": "normal",
                     "span": f"L{lineno}-L{end_lineno}",
                     "condition": f"raise {exc_expr}",
                 })
@@ -424,24 +521,39 @@ def _extract_python_branches(
                         "symbol": scope_name,
                         "symbol_span": scope_span,
                         "kind": "fail_return",
-                        "priority": "high",
+                        "priority": "normal",
                         "span": f"L{lineno}-L{end_lineno}",
                         "condition": f"return {node.value.value!r}",
                     })
             elif isinstance(node, ast.Call):
                 call_str = _safe_unparse(node, limit=160)
                 func_str = _safe_unparse(node.func, limit=80)
-                if func_str.endswith(("add_argument", "add_subparsers")):
+                if func_str.endswith("add_subparsers"):
+                    branches.append({
+                        "file": rel,
+                        "symbol": scope_name,
+                        "symbol_span": scope_span,
+                        "kind": "cli_subcommand",
+                        "priority": "high",
+                        "span": f"L{lineno}-L{end_lineno}",
+                        "condition": call_str,
+                    })
+                elif func_str.endswith("add_argument"):
                     branches.append({
                         "file": rel,
                         "symbol": scope_name,
                         "symbol_span": scope_span,
                         "kind": "cli_option",
-                        "priority": "high",
+                        "priority": "normal",
                         "span": f"L{lineno}-L{end_lineno}",
                         "condition": call_str,
                     })
-                if SUBAGENT_CALL_RE.search(call_str):
+                fn_tail = func_str.split(".")[-1]
+                kw_names = {kw.arg for kw in node.keywords if kw.arg}
+                if (
+                    fn_tail in {"invoke_subagent", "define_subagent", "send_message", "manage_subagents", "run_workflow", "swarm", "Task", "Agent"}
+                    or bool(kw_names & {"subagent_type", "agent_name", "TypeName"})
+                ):
                     subagent_invocations.append({
                         "file": rel,
                         "line": lineno,
@@ -450,20 +562,6 @@ def _extract_python_branches(
                         "targets": _extract_subagent_names(call_str),
                         "snippet": call_str,
                     })
-
-    for top in tree.body:
-        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            end = getattr(top, "end_lineno", top.lineno)
-            inspect_scope(top.name, f"L{top.lineno}-L{end}", top.body)
-        elif isinstance(top, ast.ClassDef):
-            c_end = getattr(top, "end_lineno", top.lineno)
-            non_methods = [s for s in top.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))]
-            if non_methods:
-                inspect_scope(top.name, f"L{top.lineno}-L{c_end}", non_methods)
-            for item in top.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    m_end = getattr(item, "end_lineno", item.lineno)
-                    inspect_scope(f"{top.name}.{item.name}", f"L{item.lineno}-L{m_end}", item.body)
 
     seen: set[tuple[str, str, str]] = set()
     uniq_branches: list[dict[str, Any]] = []
@@ -492,17 +590,12 @@ def scan_python(
         tree = ast.parse(src)
         raw_doc = (ast.get_docstring(tree) or "").strip()
         doc = " ".join(raw_doc.splitlines()[:2])[:220]
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                end = getattr(node, "end_lineno", node.lineno)
-                symbols[node.name] = f"L{node.lineno}-L{end}"
-            elif isinstance(node, ast.ClassDef):
-                end = getattr(node, "end_lineno", node.lineno)
-                symbols[node.name] = f"L{node.lineno}-L{end}"
-                for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        m_end = getattr(item, "end_lineno", item.lineno)
-                        symbols[f"{node.name}.{item.name}"] = f"L{item.lineno}-L{m_end}"
+        scopes = _collect_python_scopes(tree, total)
+        for s_name, s_span, _, reg_sym in scopes:
+            if reg_sym and "." not in s_name.split(".", 1)[-1]:
+                symbols[s_name] = s_span
+            elif reg_sym:
+                symbols[s_name] = s_span
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -512,7 +605,11 @@ def scan_python(
                     imports.add(node.module.split(".")[0])
         schemas = _extract_python_schemas(tree, rel)
         io_signals = _extract_python_io_signals(tree)
-        branches, subagent_invocations = _extract_python_branches(tree, rel)
+        branches, subagent_invocations = _extract_python_branches(scopes, rel)
+        if any(b["symbol"] == "<module>" for b in branches) or any(inv["context"] == "<module>" for inv in subagent_invocations):
+            for s_name, s_span, _, _ in scopes:
+                if s_name == "<module>":
+                    symbols["<module>"] = s_span
     except SyntaxError as exc:
         doc = f"[SyntaxError: {exc}]"
 
@@ -537,13 +634,42 @@ def scan_python(
     return py_info, branches, subagent_invocations, schemas
 
 
-def _find_brace_block_end(lines: list[str], start_idx_0: int) -> int:
-    """Best-effort brace block end line (1-indexed) for JS/TS/Shell functions."""
+def _strip_code_literals_and_comments(line: str, is_shell: bool) -> str:
+    """Replace string literal contents and trailing comments so brace counting never misfires."""
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if is_shell and ch == "#" and (i == 0 or line[i - 1].isspace()):
+            break
+        if not is_shell and ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_brace_block_end(lines: list[str], start_idx_0: int, is_shell: bool = False) -> int:
+    """Best-effort brace block end line (1-indexed) ignoring string literals and comments."""
     depth = 0
     saw_open = False
     for i in range(start_idx_0, len(lines)):
-        line = lines[i]
-        for ch in line:
+        cleaned = _strip_code_literals_and_comments(lines[i], is_shell=is_shell)
+        for ch in cleaned:
             if ch == "{":
                 depth += 1
                 saw_open = True
@@ -562,40 +688,32 @@ def scan_other_script(
     total = len(lines)
     ext = path.suffix.lower()
     symbols: dict[str, str] = {}
+    fn_ranges: list[tuple[str, int, int]] = []
     branches: list[dict[str, Any]] = []
     invocations: list[dict[str, Any]] = []
     imports: list[str] = []
 
     is_shell = ext in {".sh", ".bash"}
+    default_scope = "(script)" if is_shell else "(module)"
     js_fn_re = re.compile(
         r"^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
         r"|^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>"
     )
     sh_fn_re = re.compile(r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{?")
 
+    # Pass 1: collect function line spans and imports
     for idx0, line in enumerate(lines):
         lineno = idx0 + 1
         stripped = line.strip()
         if not stripped or stripped.startswith(("#!", "//")) or (is_shell and stripped.startswith("#")):
             continue
-
         if is_shell:
             m_fn = sh_fn_re.match(stripped)
             if m_fn:
                 fn_name = m_fn.group(1)
-                end_ln = _find_brace_block_end(lines, idx0)
+                end_ln = _find_brace_block_end(lines, idx0, is_shell=True)
                 symbols[fn_name] = f"L{lineno}-L{end_ln}"
-            if re.match(r"^(if|elif|case)\b", stripped) or re.search(r"\bexit\s+[1-9]\d*\b", stripped):
-                kind = "fail_return" if "exit " in stripped else "if_elif"
-                branches.append({
-                    "file": rel,
-                    "symbol": next(reversed(symbols), "(script)"),
-                    "symbol_span": f"L1-L{total}",
-                    "kind": kind,
-                    "priority": "high" if kind == "fail_return" or stripped.startswith("case") else "normal",
-                    "span": f"L{lineno}-L{lineno}",
-                    "condition": stripped[:110],
-                })
+                fn_ranges.append((fn_name, lineno, end_ln))
         else:
             m_imp = re.match(r"""^import\s+.*?from\s+['"]([^'"]+)['"]""", stripped)
             if m_imp and m_imp.group(1) not in imports:
@@ -603,16 +721,54 @@ def scan_other_script(
             m_fn = js_fn_re.match(stripped)
             if m_fn:
                 fn_name = m_fn.group(1) or m_fn.group(2)
-                end_ln = _find_brace_block_end(lines, idx0)
+                end_ln = _find_brace_block_end(lines, idx0, is_shell=False)
                 symbols[fn_name] = f"L{lineno}-L{end_ln}"
-            if re.match(r"^(if|else\s+if|switch|catch|throw)\b", stripped):
-                kind = "raise" if stripped.startswith("throw") else ("except" if stripped.startswith("catch") else ("match" if stripped.startswith("switch") else "if_elif"))
+                fn_ranges.append((fn_name, lineno, end_ln))
+
+    def _enclosing_scope(ln: int) -> tuple[str, str]:
+        best_name = default_scope
+        best_span = f"L1-L{total}"
+        best_len = total + 1
+        for fn_name, s_ln, e_ln in fn_ranges:
+            if s_ln <= ln <= e_ln and (e_ln - s_ln) < best_len:
+                best_name = fn_name
+                best_span = f"L{s_ln}-L{e_ln}"
+                best_len = e_ln - s_ln
+        return best_name, best_span
+
+    # Pass 2: collect branches and subagent invocations with accurate enclosing scope
+    for idx0, line in enumerate(lines):
+        lineno = idx0 + 1
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#!", "//")) or (is_shell and stripped.startswith("#")):
+            continue
+        sc_name, sc_span = _enclosing_scope(lineno)
+
+        if is_shell:
+            if re.match(r"^(if|elif|case)\b", stripped) or re.search(r"\bexit\s+[1-9]\d*\b", stripped):
+                kind = "fail_return" if "exit " in stripped else ("match" if stripped.startswith("case") else "if_elif")
                 branches.append({
                     "file": rel,
-                    "symbol": next(reversed(symbols), "(module)"),
-                    "symbol_span": f"L1-L{total}",
+                    "symbol": sc_name,
+                    "symbol_span": sc_span,
                     "kind": kind,
-                    "priority": "high" if kind in {"raise", "except", "match"} else _classify_branch_priority("if_elif", stripped),
+                    "priority": "high" if kind == "match" else _classify_branch_priority(kind, stripped),
+                    "span": f"L{lineno}-L{lineno}",
+                    "condition": stripped[:110],
+                })
+        else:
+            if re.match(r"^(if|else\s+if|switch|catch|throw)\b", stripped):
+                kind = (
+                    "raise" if stripped.startswith("throw")
+                    else ("except" if stripped.startswith("catch")
+                          else ("match" if stripped.startswith("switch") else "if_elif"))
+                )
+                branches.append({
+                    "file": rel,
+                    "symbol": sc_name,
+                    "symbol_span": sc_span,
+                    "kind": kind,
+                    "priority": _classify_branch_priority(kind, stripped),
                     "span": f"L{lineno}-L{lineno}",
                     "condition": stripped[:110],
                 })
@@ -622,7 +778,7 @@ def scan_other_script(
                 "file": rel,
                 "line": lineno,
                 "span": f"L{lineno}-L{lineno}",
-                "context": next(reversed(symbols), path.name),
+                "context": sc_name,
                 "targets": _extract_subagent_names(stripped),
                 "snippet": stripped[:180],
             })
@@ -645,21 +801,25 @@ def scan_config(path: Path, rel: str) -> tuple[dict[str, Any], list[dict[str, An
     schemas: list[dict[str, Any]] = []
     top_keys: list[str] = []
     ext = path.suffix.lower()
+    is_workflow_cfg = any(tok in path.name.lower() for tok in ("workflow", "agent", "swarm", "plugin"))
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
         lines = raw.splitlines()
         total = len(lines)
-        for idx, line in enumerate(lines, 1):
-            stripped = line.strip()
-            if stripped and SUBAGENT_CALL_RE.search(stripped):
-                invocations.append({
-                    "file": rel,
-                    "line": idx,
-                    "span": f"L{idx}-L{idx}",
-                    "context": path.name,
-                    "targets": _extract_subagent_names(stripped),
-                    "snippet": stripped[:180],
-                })
+        if is_workflow_cfg:
+            for idx, line in enumerate(lines, 1):
+                stripped = line.strip()
+                if stripped and SUBAGENT_CALL_RE.search(stripped):
+                    targets = _extract_subagent_names(stripped)
+                    if targets:
+                        invocations.append({
+                            "file": rel,
+                            "line": idx,
+                            "span": f"L{idx}-L{idx}",
+                            "context": path.name,
+                            "targets": targets,
+                            "snippet": stripped[:180],
+                        })
         if ext == ".json" and len(raw) < 2_000_000:
             try:
                 parsed = json.loads(raw)

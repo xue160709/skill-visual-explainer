@@ -4,39 +4,44 @@ description: >-
   Generate an interactive, offline self-contained HTML visualization canvas to explain
   any Agent Skill, multi-skill system, or script-backed workflow. Use when the user asks
   to visually explain a Skill's end-to-end flow, causal logic, conditional branches,
-  subagent topology, produced fields/schemas, Skill markdown instructions/prompts,
+  subagent topology, produced fields/contracts, Skill markdown instructions/prompts,
   code files, libraries, and exact source line ranges.
 ---
 
-# `skill-visual-explainer`：Agent Skill 交互式可视化讲解生成器
+# `skill-visual-explainer`：Agent Skill 交互式架构可视化编译器
 
-将任意一个或多个 Agent Skill（含 `SKILL.md`、`references/*.md`、`agents/*.md`、共享配置与 Python/JS/TS/Shell 脚本）转化为**离线自包含的交互式 HTML 架构画布**，让读者一眼看透：完整因果流程与全部条件分支、**Subagents 派发与隔离拓扑**、每一步**为什么存在（删掉会出什么错）**、AI 与确定性代码的职责边界、数据实质变形链（Data Delta）、真实 Prompt/CLI、无省略字段字典，以及 **100% 脚本实测的精确行号（`Lxx-Lyy`）**。
+将任意单/多 Agent Skill（含 `SKILL.md`、`references/*.md`、`agents/*.md`、配置文件与 Python/JS/TS/Shell 脚本）编译为**离线自包含的交互式 HTML 架构画布** + **极简 AI 排障摘要 Markdown**。
+
+> **人机职责彻底分离**：确定性脚本包揽「全仓行号/AST 扫描、文件与依赖卡片生成、函数行段回填、SVG 零重叠布局渲染、拓扑与行段真伪校验」；**你只需阅读 [references/model-schema.md](./references/model-schema.md)，将 100% 精力投入编写结构化语义模型 `skill_model.json`，严禁手写 HTML/CSS/JS。**
 
 ---
 
-## 核心红线
+## 架构建模四大引导原则（写 `skill_model.json` 前必读）
 
-1. **逻辑与渲染分离**：禁止手写重复 CSS/JS 外壳挤占分析篇幅；按 [references/model-schema.md](./references/model-schema.md) 编写结构化 `skill_model.json`，再由 [scripts/build_visual_html.py](./scripts/build_visual_html.py) 确定性编译成符合 [references/design-system.md](./references/design-system.md) 与 [references/canvas-blueprint.md](./references/canvas-blueprint.md) 的三视图画布。
-2. **每个节点必须答齐「逻辑五问」，零省略**：
-   - **Q1 设计意图与反事实（`why_exists`）**：为什么单拆这一步？删掉或合并它会导致什么具体故障？
-   - **Q2 执行职责边界（`role` + `executor_boundary`）**：哪部分交给 AI 语义判断，哪部分由确定性脚本硬锁死？
-   - **Q3 数据实质变形（`io.input` / `output` / `data_delta`）**：上游传了什么具体产物，本步新增、修改或过滤了哪些关键字段？
-   - **Q4 规范出处与真实指令（`skill_logic`）**：精确到 `文件:L起-L止` 的章节、加载的 `references/*.md`、核心规则条款与真实 Prompt 骨架或 CLI 命令（Subagent 节点必填完整 `subagent_contract`）。
-   - **Q5 分支判据与失败闭环（`predicate` + `failure_handling`）**：失败怎么回环或阻断？每个 `<polygon>` 菱形节点必须有 `>= 2` 条带条件标签的出边。
-   - **禁止省略占位词**：描述与字段说明中严禁出现 `"..."`、`"其余略"`、`"其余字段略"`、`"同上"`、`"以此类推"`、`"TODO"`。
-3. **核心资产必须入图**：所有 `SKILL.md`（及其全部工作流 `##` 二级章节）、`agents/*.md` 与核心脚本必须绑定到画布具体步骤节点，不得只列在视图 3 文件列表中。
-4. **行号真伪核验与高优分支 100% 对账**：所有 `Lxx-Lyy` 必须源自 [scripts/scan_skill_repo.py](./scripts/scan_skill_repo.py) 实测且不越界；扫描出的全部 `high_priority_scopes` 必须 100% 映射到画布节点或填入 `high_priority_branch_ledger` 对账。
-5. **零外部 CDN、零 JS 语法错误、零节点重叠、全连线可模拟**：画布每一条有向边都必须绑定至少 1 个具体的路径模拟场景，且最终必须通过 `verify_html.py --inventory` 拿到 `"ok": true`（`errors == []`）才准交付。
+1. **节点切分粒度（防过碎成函数调用图 / 防过粗成黑盒）**
+   - 仅在发生以下三类边界之一时单拆画布节点：① **执行主体切换**（人 ↔ 主 Agent ↔ Subagent ↔ 确定性脚本）；② **关键状态/产物落盘边界**；③ **改变后续走向的业务路由或硬门禁分叉**。
+   - 脚本内部的辅助函数一律聚合进所属步骤节点的 `code_refs[].symbols`，不要一个函数画一个框。单条主泳道建议控制在 **4–12 个核心认知节点**。
+2. **四类 Skill 原型自适应（按目标本质建模，不生搬硬套）**
+   - **知识/规则型**（仅 `SKILL.md` + `references/*.md`）：重点拆解触发判据、按需加载哪份 `references` 与核心防呆红线；设 `meta.view2_label: "规范与检查契约"`，在 `step_fields` 收录关键检查项。
+   - **CLI / 工具编排型**：重点拆解子命令路由决策、鉴权/沙箱边界与错误恢复闭环；设 `meta.view2_label: "命令与状态契约"`，收录核心命令参数或状态契约。
+   - **数据 / Schema 流水线型**：重点拆解确定性预处理 vs AI 语义判断的边界与门禁打回回环；设 `meta.view2_label: "完整字段字典"`，无遗漏收录全部产出字段。
+   - **多智能体 / Subagent 协作型**：用独立子泳道 + `shape: "subagent"` 卡片画齐 **父→子派发边、并发轨道、子→父虚线回传边、超时/失败异常边**，并用 `isolation_boxes` 框出上下文隔离边界。
+3. **网格视觉叙事口诀（`(lane, col, row)` 自动排布）**
+   - 主干路径保持 `row: 0`，按 `col: 0, 1, 2...` 从左向右平直推进；
+   - 并行分叉或次级路由分支向 `row: 1, 2...` 纵向展开，下游再汇聚回 `row: 0`；
+   - Subagent 节点置于相邻子泳道的对应 `col` 列，使派发边与回传边自然垂直对齐。
+4. **零手抄客观元数据（交给 `--inventory` 自动注入）**
+   - 编译时传入 `--inventory`，编译器会自动生成视图 3 全量文件卡片（精确 `L1-LN` 行数、标准库/第三方库/内部模块标签与默认章节/函数高亮），无需手抄 `repo_files[]` 行号，只需在 `file_annotations` 中补充每个文件的业务职责；
+   - `code_refs[].symbols` 可直接写裸函数名（如 `"scan_root()"`），编译器会自动从 AST 索引回填精确 `[Lxx-Lyy]`；
+   - 字段/契约统一在各节点的 `step_fields[]` 单点声明（自动汇总至视图 2，无需在顶层 `fields[]` 重复抄写第二遍）。
 
 ---
 
 ## 标准五步工作流
 
-> 以下命令中的 `<skill-dir>` 均指**本 `SKILL.md` 所在的 Skill 根目录**（通过 `npx skills add` 安装后可能是 `.agents/skills/skill-visual-explainer`、`.claude/skills/skill-visual-explainer` 或 `~/.gemini/config/skills/skill-visual-explainer`）。
+> 下方 `<skill-dir>` 指**本 `SKILL.md` 所在的目录**（如 `.agents/skills/skill-visual-explainer`、`~/.gemini/config/skills/skill-visual-explainer` 等）。
 
-### 第 1 步：确定性扫描目标仓库（拿实测行号、Schema、读写流与分支作用域）
-
-运行只读扫描脚本（纯 Python 标准库）：
+### 第 1 步：确定性扫描目标仓库（提取行号、AST 符号、Schema 与路由真源）
 
 ```bash
 python3 <skill-dir>/scripts/scan_skill_repo.py \
@@ -44,42 +49,40 @@ python3 <skill-dir>/scripts/scan_skill_repo.py \
   --out /tmp/skill_inventory.json
 ```
 
-从 `/tmp/skill_inventory.json` 直接获取实测底座：
-- `markdown_files[]`：所有 MD 的总行数、`#/##/###` 章节精确 `Lstart-Lend`、`SKILL.md` 必覆盖的 `workflow_h2_sections[]`、以及文档表格中的 `documented_fields[]`；
-- `python_scripts[]` & `other_scripts[]`：Python / JS / TS / Shell 脚本的总行数、函数与类方法精确 `Lstart-Lend`、`third_party_libs` / `std_libs` / `internal_modules` 分离结果、以及 `io_signals`（读写操作、CLI 参数、产物文件名模式）；
-- `schema_definitions[]`：自动抽取的 `TypedDict`、`@dataclass`、`BaseModel`、常量字段集与 JSON Schema 字段真源；
-- `branch_signals`：全量 `code_branches[]`、`doc_branches[]`，以及按 `file::symbol` 聚合的必对账高优分支作用域 `high_priority_scopes[]`；
-- `subagents`：`definitions[]`、`invocations[]` 与 `detected_names[]`。
+直接从 `/tmp/skill_inventory.json` 获取实测真源：
+- `markdown_files[]`：总行数、`#/##/###` 章节精确 `Lstart-Lend`、`SKILL.md` 的工作流章节 `workflow_h2_sections[]`、以及文档表格字段 `documented_fields[]`；
+- `python_scripts[]` & `other_scripts[]`：精确总行数、函数/类方法 `symbols`（`Lstart-Lend`）、标准库/第三方库/内部模块分类、读写与 CLI 信号 `io_signals`；
+- `schema_definitions[]`：自动抽取的 `TypedDict`、`@dataclass`、`BaseModel`、常量键集与 JSON Schema 字段；
+- `branch_signals.high_priority_scopes[]`：已剔除底层 `except`/`argparse` 噪音的高优业务路由作用域（`file::symbol`）；
+- `subagents`：子代理定义文件 `definitions[]`、调用点 `invocations[]` 与识别出的角色名 `detected_names[]`。
 
-### 第 2 步：精读核心源码，梳理因果链路与分支/Subagent 台账
+### 第 2 步：精读核心源码，厘清因果链路与职责边界
 
-按顺序精读源文件（严禁只凭文件名脑补）：
-1. 读完每个 `SKILL.md` 与 `agents/*.md` 全文，理清端到端阶段划分、跨步数据直传/隔离设计、以及多智能体协作边界；
-2. 读完关键 `references/*.md` 与 `schema_definitions[]` 对应代码，整理无省略的完整字段树（字段路径 → 类型/枚举 → 填写者 `AI | 脚本 | 派生` → 业务语义）；
-3. 精读核心脚本，逐条核销 `high_priority_scopes[]`（确认每处路由分流、异常拦截、门禁打回、CLI 模式分支落到哪个画布节点）与 `subagents`（查清派发方式、权限 `read-only/write/MCP`、工作区模式 `inherit/share/branch`、传入上下文与回传契约）。
+按顺序精读目标仓库源文件（严禁仅凭文件名猜测）：
+1. 精读 `SKILL.md` 与 `agents/*.md` 全文，识别该 Skill 属于上述四类原型的哪一类，梳理阶段切分、上下文隔离设计与多智能体协作契约；
+2. 精读被引用的 `references/*.md` 与 `schema_definitions[]` 对应代码，整理完整字段/契约树；
+3. 精读核心脚本，确认每处 `high_priority_scopes[]` 业务路由、门禁校验与异常回退落在哪个画布节点。
 
-### 第 3 步：编写结构化逻辑模型 `skill_model.json`
+### 第 3 步：按契约编写结构化模型 `skill_model.json`
 
-严格按照 [references/model-schema.md](./references/model-schema.md) 生成 `/tmp/skill_model.json`：
-- **泳道与网格布局**：划分 `swimlanes`（主工作流 + Subagent 子泳道 + 上下游 Skill 泳道）与 `isolation_boxes`（上下文隔离虚线框），用 `(lane, col, row)` 网格声明节点位置（由编译器自动生成零重叠像素坐标）；
-- **路径模拟场景（`scenarios`）**：包含 `all`（全景）+ 至少 3 个具象业务场景（如标准通过路径、典型路由分流/Subagent 并发路径、门禁报错打回重修路径），确保每条 `edge` 都绑定具体场景；
-- **逐节点写透「逻辑五问」**、逐字段填齐 `fields[]`、全文件收录 `repo_files[]`、100% 核销 `high_priority_branch_ledger[]`。
+阅读并严格遵循 [references/model-schema.md](./references/model-schema.md) 生成 `/tmp/skill_model.json`：
+- 定义 `swimlanes`、可选 `isolation_boxes` 与 `scenarios`（`all` 全景 + 覆盖所有连线的具象连通业务场景）；
+- 按节点类型分级写透核心问题与反事实（杜绝同义反复水话与任何省略占位词），用 `step_fields` 声明本步产出字段/契约，用 `file_annotations` 说明各文件职责，核销全部 `high_priority_scopes[]`。
 
-### 第 4 步：确定性编译离线自包含交互式 HTML（与可选极简 Mermaid MD）
-
-运行内置编译器生成目标 HTML（默认输出到 `<目标仓库>/docs/<skill-name>-visual.html`，可同时传 `--out-md` 伴生输出极简 Mermaid + 步骤表 Markdown，方便直接喂给其他 AI 排障）：
+### 第 4 步：确定性编译交互式 HTML（及可选极简 AI 摘要 MD）
 
 ```bash
 python3 <skill-dir>/scripts/build_visual_html.py \
   /tmp/skill_model.json \
   --out <输出路径.html> \
   --out-md <可选极简流程摘要.md> \
-  --inventory /tmp/skill_inventory.json
+  --inventory /tmp/skill_inventory.json \
+  --source-root <目标 Skill 目录或仓库根目录>
 ```
 
-编译器会自动从 `--inventory` 补齐精确行数、标准库/第三方库/内部模块标签与文件→步骤双向跳转胶囊，自动打包所有引用行段的真实源码原文（点击 `文件:Lxx-Lyy` 或函数 `[Lxx-Lyy]` 在检查器左侧并排预览），并生成支持鼠标拖拽平移/滚轮缩放的交互画布与顶部 `📋 AI 流程摘要` 一键复制入口。
+编译器会先对 `skill_model.json` 执行未知键名与枚举预检（拼写错误秒级定位），再自动注入文件行数/依赖标签/函数行号、打包目标仓真实源码切片（点击抽屉或代码库任意行号在左侧并排预览原文），并渲染交互式画布与顶栏 `📋 AI 流程摘要` 一键复制弹窗。
 
-### 第 5 步：运行硬门禁校验（`errors == []` 方可交付）
+### 第 5 步：运行硬门禁校验（`ok == true` 且 `errors == []` 方可交付）
 
 ```bash
 python3 <skill-dir>/scripts/verify_html.py \
@@ -87,7 +90,7 @@ python3 <skill-dir>/scripts/verify_html.py \
   --inventory /tmp/skill_inventory.json
 ```
 
-- 若 `ok` 为 `false`，根据 `errors` 精准定位漏掉的「逻辑五问」字段、越界行号、未入图文件/章节、未加标签的菱形分支或未对账的 `high_priority_scopes`，修正 `/tmp/skill_model.json` 后重跑第 4–5 步，直至 `"ok": true` 且 `errors == []`。
-- 若目标为多 Skill 大型复杂系统，可在硬门禁通过后派发一个只读 `research` 子代理对照原 `SKILL.md` 做独立语义复核，确保没有任何隐性业务规则遗漏。
+- 校验器执行六大确定性门禁：零外部 CDN、`node --check` 内联 JS 语法、节点分级逻辑完整性与反省略词、场景子图连通性与 SVG 零重叠、文件行段与 AST 函数行号真伪核验、核心文件/工作流章节/路由作用域 100% 覆盖对账。
+- 若 `ok` 为 `false`，根据 `errors` 修正 `/tmp/skill_model.json` 后重跑第 4–5 步直至清零。若目标为超大型多 Skill 系统，可在通过门禁后可选派发只读 `research` 子代理对照原 `SKILL.md` 做语义复核。
 
-交付回复中附上可点击的 `file://` 链接，简明汇报：画布节点/菱形分支/Subagent 数、模拟场景数、收录的字段与文件总数、第三方依赖结论，以及 `verify_html.py` 的 `coverage` 实测指标。
+交付回复中附上可点击的 `file://` 链接，简明汇报画布节点/分支/Subagent 数、模拟场景数、收录的字段/契约与文件数、第三方依赖结论及 `verify_html.py` 实测覆盖指标。
