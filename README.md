@@ -2,6 +2,20 @@
 
 将任意一个或多个 Agent Skill（含 `SKILL.md`、`references/*.md`、`agents/*.md`、共享配置与 Python/JS/TS/Shell 脚本）转化为**离线自包含的交互式 HTML 架构画布**与**极简 Mermaid / Markdown 流程摘要**。
 
+## 效果预览
+
+### 1. 交互式 SVG 流程图画布（支持拖拽平移、滚轮缩放与路径模拟）
+
+![交互式流程图画布预览](./assets/preview-canvas.png)
+
+### 2. 清爽节点检查器 + 点击行号在左侧并排预览真实源码
+
+![检查器抽屉与左侧源码原文预览](./assets/preview-drawer-source.png)
+
+### 3. 极简 AI 流程摘要（Mermaid + 步骤表一键复制，方便喂给其他 AI 排障）
+
+![AI 极简流程摘要与 Mermaid 复制弹窗](./assets/preview-ai-brief.png)
+
 ## 核心特性
 
 - **确定性仓库扫描（`scripts/scan_skill_repo.py`）**：纯 Python 标准库，自动提取 Markdown 章节精确行号（`Lxx-Lyy`）、Python/JS/TS/Shell 函数与类方法行号、Schema 字段真源、文件读写信号、Subagent 拓扑以及按 `file::symbol` 聚合的高优分支作用域。
@@ -17,6 +31,7 @@
 ```text
 skill-visual-explainer/
 ├── SKILL.md                      # Agent Skill 主入口与五步工作流
+├── assets/                       # README 效果预览截图
 ├── references/
 │   ├── model-schema.md           # skill_model.json 结构化契约
 │   ├── canvas-blueprint.md       # 交互画布、抽屉与源码预览布局规范
